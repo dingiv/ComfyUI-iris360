@@ -1,11 +1,12 @@
 """ComfyUI nodes for iris-360 equirectangular panorama generation and projection helpers."""
 from __future__ import annotations
 
-import json
+import gc
+import importlib
 import logging
 import os
-import subprocess
-import tempfile
+import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -18,9 +19,15 @@ from .extract_latlon_patch import extract_quad
 from .render_equirect_view import render_view
 
 LOG = logging.getLogger("iris360")
-GENERATION_TIMEOUT_S = 1800
-DEFAULT_IRIS_PYTHON = "/mnt/data/iris-360/.venv/bin/python"
+DEFAULT_IRIS_ROOT = "/mnt/data/iris-360"
 DEFAULT_IRIS_WEIGHTS = "/mnt/data/models/iris-360"
+
+# One pipeline per ComfyUI process. It is loaded into host memory and offloaded to the
+# selected CUDA card one component at a time, so it does not pin VRAM between requests
+# and does not spawn a second Python process.
+_PIPELINE_LOCK = threading.RLock()
+_PIPELINE: object | None = None
+_PIPELINE_KEY: tuple[str, str, str, str, str, bool] | None = None
 
 
 def _pil_to_tensor(image: Image.Image) -> torch.Tensor:
@@ -49,42 +56,147 @@ def _next_output_path(filename_prefix: str, width: int, height: int) -> tuple[st
     return os.path.join(folder, name), name
 
 
-def _configure_device(env: dict, device: str) -> str | None:
-    """Map the node's device choice onto the iris-360 subprocess.
+def _resolve_iris_root(path_value: str) -> Path:
+    """Accept an iris-360 source checkout, or a legacy .venv/bin/python path inside it."""
+    p = Path(path_value).expanduser()
+    if p.is_file():
+        absolute = Path(os.path.abspath(p))
+        for candidate in (absolute.parent.parent.parent, absolute.parent.parent):
+            if (candidate / "iris360" / "__init__.py").is_file():
+                return candidate.resolve()
+        raise RuntimeError(
+            f"cannot locate an iris-360 source checkout from Python path {p}; "
+            "point iris_path at the directory containing iris360/"
+        )
+    if p.is_dir() and (p / "iris360" / "__init__.py").is_file():
+        return p.resolve()
+    raise RuntimeError(
+        f"iris-360 source directory not found: {p} (expected a directory containing iris360/)"
+    )
 
-    Explicit cuda:N is handled by restricting CUDA_VISIBLE_DEVICES to that visible
-    device and letting iris-360 use its automatic memory placement (which enables
-    tiled decode on 24 GB cards). Passing --device cuda:N would force manual
-    placement and can OOM on a 24 GB card during decode.
-    """
+
+def _import_iris(root: Path):
+    root_str = str(root)
+    existing = sys.modules.get("iris360")
+    if existing is not None and getattr(existing, "__file__", None):
+        existing_root = Path(existing.__file__).resolve().parent.parent
+        if existing_root != root:
+            raise RuntimeError(
+                f"iris360 is already imported from {existing_root}, requested {root}; "
+                "use one checkout per ComfyUI process"
+            )
+    elif root_str not in sys.path:
+        sys.path.insert(0, root_str)
+        importlib.invalidate_caches()
+    try:
+        import iris360
+    except Exception as exc:
+        raise RuntimeError(f"failed to import iris360 from {root}: {exc}") from exc
+    imported_root = Path(iris360.__file__).resolve().parent.parent
+    if imported_root != root:
+        raise RuntimeError(f"iris360 imported from {imported_root}, expected {root}")
+    return iris360
+
+
+def _target_device(device: str) -> str:
     if device in ("auto", "cuda"):
-        return None
-    if device == "cpu":
-        return "cpu"
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available in ComfyUI; set device=cpu or enable CUDA")
+        return f"cuda:{torch.cuda.current_device()}"
     if device.startswith("cuda:"):
         try:
             index = int(device.split(":", 1)[1])
         except ValueError as exc:
             raise ValueError(f"invalid device choice: {device!r}") from exc
-        if index < 0:
-            raise ValueError(f"invalid device choice: {device!r}")
-        visible = env.get("CUDA_VISIBLE_DEVICES")
-        if visible:
-            tokens = [token.strip() for token in visible.split(",") if token.strip()]
-            if index >= len(tokens):
-                raise ValueError(
-                    f"{device} is outside ComfyUI's visible CUDA devices: "
-                    f"CUDA_VISIBLE_DEVICES={visible!r}"
-                )
-            env["CUDA_VISIBLE_DEVICES"] = tokens[index]
-        else:
-            env["CUDA_VISIBLE_DEVICES"] = str(index)
-        return None
+        count = torch.cuda.device_count()
+        if index < 0 or index >= count:
+            raise ValueError(
+                f"{device} is outside ComfyUI's visible CUDA devices (device_count={count})"
+            )
+        return device
+    if device == "cpu":
+        return "cpu"
     raise ValueError(f"invalid device choice: {device!r}")
 
 
+def _free_comfyui_models() -> None:
+    """Let ComfyUI drop its cached models so they do not collide with iris-360's working set."""
+    try:
+        import comfy.model_management as model_management
+    except ImportError as exc:
+        LOG.debug("ComfyUI model management unavailable: %s", exc)
+        return
+    try:
+        model_management.unload_all_models()
+        model_management.soft_empty_cache()
+    except Exception as exc:  # pragma: no cover - defensive around host app state
+        LOG.warning("iris-360: could not release ComfyUI models: %s", exc)
+
+
+def _release_pipeline_locked() -> None:
+    global _PIPELINE, _PIPELINE_KEY
+    if _PIPELINE is not None:
+        LOG.info("iris-360: releasing cached pipeline")
+    _PIPELINE = None
+    _PIPELINE_KEY = None
+
+
+def _release_pipeline() -> None:
+    with _PIPELINE_LOCK:
+        _release_pipeline_locked()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _get_pipeline(
+    iris,
+    key: tuple[str, str, str, str, str, bool],
+    *,
+    weights_dir: Path,
+    variant: str,
+    precision: str,
+    target_device: str,
+    enhance_prompt: bool,
+):
+    global _PIPELINE, _PIPELINE_KEY
+    with _PIPELINE_LOCK:
+        if _PIPELINE is not None and _PIPELINE_KEY == key:
+            return _PIPELINE
+        _release_pipeline_locked()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        _free_comfyui_models()
+        LOG.info(
+            "iris-360: loading %s variant=%s precision=%s into host memory, offload device=%s",
+            weights_dir, variant, precision, target_device,
+        )
+        kwargs: dict = {
+            "variant": variant,
+            "precision": precision,
+            "device": "cpu",
+        }
+        if not enhance_prompt:
+            kwargs["enhancer"] = None
+        try:
+            pipeline = iris.Iris360Pipeline.from_pretrained(str(weights_dir), **kwargs)
+            if target_device != "cpu":
+                pipeline.model.enable_model_cpu_offload(target_device, pin_memory=False)
+                pipeline.model.enable_vae_tiling()
+        except Exception:
+            _release_pipeline_locked()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise
+        _PIPELINE = pipeline
+        _PIPELINE_KEY = key
+        return pipeline
+
+
 class Iris360GeneratePanorama:
-    """Generate a 3200x1600 equirectangular 360-degree panorama with iris-360."""
+    """Generate a 3200x1600 equirectangular 360-degree panorama with iris-360 inside ComfyUI."""
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -127,7 +239,7 @@ class Iris360GeneratePanorama:
                     ["auto", "cuda", "cuda:0", "cuda:1", "cpu"],
                     {
                         "default": "auto",
-                        "tooltip": "cuda:0/cuda:1 restrict the subprocess to that visible ComfyUI CUDA device and keep automatic memory placement. If ComfyUI is holding cuda:0, choose cuda:1.",
+                        "tooltip": "CUDA device used inside ComfyUI; cuda:0/cuda:1 index ComfyUI's visible CUDA devices. The model runs in-process and is offloaded to host memory between requests.",
                     },
                 ),
                 "weights": (
@@ -137,11 +249,15 @@ class Iris360GeneratePanorama:
                         "tooltip": "Local directory containing the downloaded iris-360 model repository.",
                     },
                 ),
-                "python_path": (
+            },
+            "optional": {
+                # Kept optional so older API prompts (which sent python_path / filename_prefix or neither)
+                # still validate; widget order matches the previous required order.
+                "iris_path": (
                     "STRING",
                     {
-                        "default": DEFAULT_IRIS_PYTHON,
-                        "tooltip": "Python executable of the isolated iris-360 environment.",
+                        "default": DEFAULT_IRIS_ROOT,
+                        "tooltip": "Local iris-360 source checkout (the directory containing iris360/). It is imported directly into ComfyUI's Python process; no subprocess is started. A legacy .venv/bin/python path is also accepted.",
                     },
                 ),
                 "filename_prefix": (
@@ -151,8 +267,6 @@ class Iris360GeneratePanorama:
                         "tooltip": "Output prefix under ComfyUI's output directory. The PNG keeps its GPano 360 metadata.",
                     },
                 ),
-            },
-            "optional": {
                 "reference_images": (
                     "IMAGE",
                     {
@@ -176,95 +290,94 @@ class Iris360GeneratePanorama:
         enhance_prompt,
         device,
         weights,
-        python_path,
-        filename_prefix,
+        iris_path=DEFAULT_IRIS_ROOT,
+        filename_prefix="Iris360/iris360",
         reference_images=None,
     ):
         prompt = (prompt or "").strip()
-        python_exe = Path(python_path).expanduser()
         weights_dir = Path(weights).expanduser()
-        if not python_exe.is_file():
-            raise RuntimeError(f"iris-360 Python executable not found: {python_exe}")
         if not weights_dir.is_dir():
             raise RuntimeError(
                 f"iris-360 weights directory not found: {weights_dir}; "
-                "run tools/download_weights.py first or set the weights widget"
+                "run download_weights.py first or set the weights widget"
             )
         if not prompt and reference_images is None:
             raise ValueError("provide a prompt, reference_images, or both")
 
-        image_count = 0
+        reference_images_pil: list[Image.Image] = []
         if reference_images is not None:
             if not isinstance(reference_images, torch.Tensor):
                 raise TypeError("reference_images must be a ComfyUI IMAGE tensor")
             if reference_images.ndim != 4:
-                raise ValueError(f"reference_images must have shape [B,H,W,3], got {tuple(reference_images.shape)}")
+                raise ValueError(
+                    f"reference_images must have shape [B,H,W,3], got {tuple(reference_images.shape)}"
+                )
             image_count = int(reference_images.shape[0])
             if not 1 <= image_count <= 4:
                 raise ValueError(f"iris-360 accepts 1 to 4 reference photos, got {image_count}")
-
-        out_path, _ = _next_output_path(filename_prefix, 3200, 1600)
-        cmd = [
-            str(python_exe),
-            "-m",
-            "iris360.sample",
-            "--weights",
-            str(weights_dir),
-            "--variant",
-            variant,
-            "--precision",
-            precision,
-            "--seed",
-            str(int(seed)),
-            "--out",
-            out_path,
-        ]
-        if prompt:
-            cmd += ["--prompt", prompt]
-        if not enhance_prompt:
-            cmd.append("--no-enhance")
-
-        env = os.environ.copy()
-        env.setdefault("PYTHONUNBUFFERED", "1")
-        explicit_device = _configure_device(env, device)
-        if explicit_device is not None:
-            cmd += ["--device", explicit_device]
-        iris_root = python_exe.absolute().parent.parent.parent
-        cwd = str(iris_root) if (iris_root / "iris360").is_dir() else None
-
-        with tempfile.TemporaryDirectory(prefix="iris360_refs_") as tmpdir:
             for i in range(image_count):
-                arr = _tensor_to_uint8(reference_images[i])
-                ref_path = os.path.join(tmpdir, f"reference_{i}.png")
-                Image.fromarray(arr).save(ref_path)
-                cmd += ["--image", ref_path]
+                reference_images_pil.append(Image.fromarray(_tensor_to_uint8(reference_images[i])))
 
-            LOG.info("iris-360: running %s variant=%s device=%s", " ".join(cmd), variant, device)
+        root = _resolve_iris_root(iris_path)
+        with _PIPELINE_LOCK:
+            iris = _import_iris(root)
+            target_device = _target_device(device)
+            key = (
+                str(root),
+                str(weights_dir.resolve()),
+                variant,
+                precision,
+                target_device,
+                bool(enhance_prompt),
+            )
+            _free_comfyui_models()
+            pipeline = _get_pipeline(
+                iris,
+                key,
+                weights_dir=weights_dir,
+                variant=variant,
+                precision=precision,
+                target_device=target_device,
+                enhance_prompt=bool(enhance_prompt),
+            )
+            LOG.info(
+                "iris-360: generating variant=%s seed=%s device=%s references=%d",
+                variant, int(seed), target_device, len(reference_images_pil),
+            )
             try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=cwd,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=GENERATION_TIMEOUT_S,
+                panorama = pipeline(
+                    prompt,
+                    images=reference_images_pil,
+                    seed=int(seed),
+                    enhance=None if enhance_prompt else False,
                 )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
-                    f"iris-360 generation timed out after {GENERATION_TIMEOUT_S}s"
-                ) from exc
+            except torch.OutOfMemoryError:
+                _release_pipeline_locked()
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                raise
 
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip()
-            raise RuntimeError(f"iris-360 failed (exit {proc.returncode}): {detail[-4000:]}")
-        if not os.path.isfile(out_path):
-            raise RuntimeError(f"iris-360 finished but did not write {out_path}")
-        if proc.stderr:
-            LOG.info("iris-360 log:\n%s", proc.stderr.strip()[-4000:])
+        for note in panorama.notes:
+            LOG.info("iris-360 note: %s", note)
+        if panorama.prompt is not None:
+            LOG.info(
+                "iris-360 prompt: rewritten=%s reason=%s",
+                panorama.prompt.rewritten,
+                panorama.prompt.reason,
+            )
 
-        with Image.open(out_path) as im:
-            tensor = _pil_to_tensor(im)
-        return (tensor, out_path)
+        out_path, _ = _next_output_path(filename_prefix, panorama.width, panorama.height)
+        panorama.save(out_path, description=prompt)
+        image = (
+            panorama.rgb.detach()
+            .to(device="cpu", dtype=torch.float32)
+            .clamp(0.0, 1.0)
+            .unsqueeze(0)
+            .contiguous()
+        )
+        LOG.info("iris-360: saved %s (%dx%d)", out_path, panorama.width, panorama.height)
+        return (image, out_path)
 
 
 class Iris360ExtractLatLonPatch:

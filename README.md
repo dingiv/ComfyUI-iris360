@@ -7,8 +7,12 @@ ComfyUI custom nodes for **Sperid Labs iris-360**: a 9B open-weights model that 
 
 - **Iris-360 Generate Panorama**
   - Text / photo / text+photo generation.
-  - Calls the isolated iris-360 environment through a subprocess so ComfyUI's own
-    Torch/Transformers environment is not modified.
+  - Runs **in-process inside ComfyUI** (no separate server or Python process): the
+    node imports the `iris360` package from `iris_path` and loads the pipeline once.
+  - The cached pipeline lives in host memory and is offloaded to the selected CUDA
+    device one component at a time with tiled VAE decode, so idle VRAM is not held
+    between requests. ComfyUI's cached models are released before loading/running it
+    to avoid VRAM collisions.
   - Saves the PNG with its GPano 360° metadata under ComfyUI's `output/` directory
     and returns an `IMAGE` plus the saved path.
 - **Iris-360 Extract Lat/Lon Patch**
@@ -26,24 +30,27 @@ ComfyUI custom nodes for **Sperid Labs iris-360**: a 9B open-weights model that 
 
 ## Requirements / paths
 
-The iris-360 model environment is kept separate because it uses PyTorch 2.13 and
-Transformers 5.15 (pinned by the fork), while ComfyUI runs its own environment.
+The node imports iris-360 directly into ComfyUI's Python environment and executes it
+in the same process. The original upstream `.venv` is no longer used at runtime; it
+can remain for CLI experiments.
 
 Current local defaults:
 
-- iris-360 code / isolated venv: `/mnt/data/iris-360`
-  - Python: `/mnt/data/iris-360/.venv/bin/python`
-- weights: `/mnt/data/models/iris-360`
+- iris-360 source checkout: `/mnt/data/iris-360` (`iris_path` widget)
+- weights: `/mnt/data/models/iris-360` (`weights` widget)
 - non-commercial license (iris-360 Dev + FLUX.2 Klein non-commercial)
 
-Both paths are node widgets and can be changed in the UI.
+Both paths are node widgets and can be changed in the UI. A legacy value pointing to
+`/mnt/data/iris-360/.venv/bin/python` is still accepted by `iris_path` for compatibility
+with older saved workflows.
 
 ## GPU selection
 
-The subprocess inherits ComfyUI's `CUDA_VISIBLE_DEVICES` mapping:
+In-process `device` uses ComfyUI's visible CUDA mapping:
 
 - Current `w3090_4080` server order: `cuda:0` = RTX 4080 SUPER, `cuda:1` = RTX 3090 Ti.
-- If ComfyUI already holds a model on `cuda:0`, pick `device=cuda:1` for iris-360.
+- Before loading/running iris-360, the node unloads ComfyUI's cached models to free VRAM;
+  the iris pipeline itself is kept in host memory and offloaded to the chosen card.
 - `fast` uses 8 steps; `dev` uses 50 steps; `base` is the guided 50-step model.
 
 `iris-360` `fast` + `dev` int8 weights are installed (~27.4 GB total); generation takes
@@ -61,9 +68,3 @@ Run tests:
 ```bash
 python test_patch_limits.py
 ```
-
-## Usage note
-
-This repository is currently a local working tree at
-`/home/div/Documents/codes/comfy-data/custom_nodes/ComfyUI-iris360` and has not been
-committed or pushed.
