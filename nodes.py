@@ -19,7 +19,7 @@ from .extract_latlon_patch import extract_quad
 from .render_equirect_view import render_view
 
 LOG = logging.getLogger("iris360")
-DEFAULT_IRIS_ROOT = "/mnt/data/iris-360"
+DEFAULT_IRIS_ROOT = "/mnt/data/comfy/iris-360"
 DEFAULT_IRIS_WEIGHTS = "/mnt/data/models/iris-360"
 
 # One pipeline per ComfyUI process. It is loaded into host memory and offloaded to the

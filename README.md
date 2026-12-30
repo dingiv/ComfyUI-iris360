@@ -35,7 +35,7 @@ in the same process.
 
 Current local defaults:
 
-- iris-360 source checkout: `/mnt/data/iris-360` (`iris_path` widget)
+- iris-360 source checkout: `/mnt/data/comfy/iris-360` (`iris_path` widget)
 - weights: `/mnt/data/models/iris-360` (`weights` widget)
 - non-commercial license (iris-360 Dev + FLUX.2 Klein non-commercial)
 
