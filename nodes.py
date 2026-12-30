@@ -57,17 +57,7 @@ def _next_output_path(filename_prefix: str, width: int, height: int) -> tuple[st
 
 
 def _resolve_iris_root(path_value: str) -> Path:
-    """Accept an iris-360 source checkout, or a legacy .venv/bin/python path inside it."""
     p = Path(path_value).expanduser()
-    if p.is_file():
-        absolute = Path(os.path.abspath(p))
-        for candidate in (absolute.parent.parent.parent, absolute.parent.parent):
-            if (candidate / "iris360" / "__init__.py").is_file():
-                return candidate.resolve()
-        raise RuntimeError(
-            f"cannot locate an iris-360 source checkout from Python path {p}; "
-            "point iris_path at the directory containing iris360/"
-        )
     if p.is_dir() and (p / "iris360" / "__init__.py").is_file():
         return p.resolve()
     raise RuntimeError(
@@ -139,14 +129,6 @@ def _release_pipeline_locked() -> None:
         LOG.info("iris-360: releasing cached pipeline")
     _PIPELINE = None
     _PIPELINE_KEY = None
-
-
-def _release_pipeline() -> None:
-    with _PIPELINE_LOCK:
-        _release_pipeline_locked()
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
 
 def _get_pipeline(
@@ -249,15 +231,11 @@ class Iris360GeneratePanorama:
                         "tooltip": "Local directory containing the downloaded iris-360 model repository.",
                     },
                 ),
-            },
-            "optional": {
-                # Kept optional so older API prompts (which sent python_path / filename_prefix or neither)
-                # still validate; widget order matches the previous required order.
                 "iris_path": (
                     "STRING",
                     {
                         "default": DEFAULT_IRIS_ROOT,
-                        "tooltip": "Local iris-360 source checkout (the directory containing iris360/). It is imported directly into ComfyUI's Python process; no subprocess is started. A legacy .venv/bin/python path is also accepted.",
+                        "tooltip": "Local iris-360 source checkout (the directory containing iris360/). Imported directly into ComfyUI's Python process.",
                     },
                 ),
                 "filename_prefix": (
@@ -267,6 +245,8 @@ class Iris360GeneratePanorama:
                         "tooltip": "Output prefix under ComfyUI's output directory. The PNG keeps its GPano 360 metadata.",
                     },
                 ),
+            },
+            "optional": {
                 "reference_images": (
                     "IMAGE",
                     {
@@ -290,8 +270,8 @@ class Iris360GeneratePanorama:
         enhance_prompt,
         device,
         weights,
-        iris_path=DEFAULT_IRIS_ROOT,
-        filename_prefix="Iris360/iris360",
+        iris_path,
+        filename_prefix,
         reference_images=None,
     ):
         prompt = (prompt or "").strip()

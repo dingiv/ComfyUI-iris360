@@ -31,8 +31,7 @@ ComfyUI custom nodes for **Sperid Labs iris-360**: a 9B open-weights model that 
 ## Requirements / paths
 
 The node imports iris-360 directly into ComfyUI's Python environment and executes it
-in the same process. The original upstream `.venv` is no longer used at runtime; it
-can remain for CLI experiments.
+in the same process.
 
 Current local defaults:
 
@@ -40,9 +39,7 @@ Current local defaults:
 - weights: `/mnt/data/models/iris-360` (`weights` widget)
 - non-commercial license (iris-360 Dev + FLUX.2 Klein non-commercial)
 
-Both paths are node widgets and can be changed in the UI. A legacy value pointing to
-`/mnt/data/iris-360/.venv/bin/python` is still accepted by `iris_path` for compatibility
-with older saved workflows.
+Both paths are node widgets and can be changed in the UI.
 
 ## GPU selection
 
