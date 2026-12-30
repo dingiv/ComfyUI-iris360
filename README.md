@@ -7,14 +7,15 @@ ComfyUI custom nodes for **Sperid Labs iris-360**: a 9B open-weights model that 
 
 - **Iris-360 Generate Panorama**
   - Text / photo / text+photo generation.
-  - Runs **in-process inside ComfyUI** (no separate server or Python process): the
-    node imports the `iris360` package from `iris_path` and loads the pipeline once.
-  - The cached pipeline lives in host memory and is offloaded to the selected CUDA
-    device one component at a time with tiled VAE decode, so idle VRAM is not held
-    between requests. ComfyUI's cached models are released before loading/running it
-    to avoid VRAM collisions.
-  - Saves the PNG with its GPano 360° metadata under ComfyUI's `output/` directory
-    and returns an `IMAGE` plus the saved path.
+  - Runs **in-process inside ComfyUI** (no separate server or Python process). The upstream
+    `iris360` package is vendored under `vendor/iris-360`.
+  - The pipeline is loaded once and cached in host memory, then offloaded to the selected
+    CUDA device one component at a time with tiled VAE decode, so idle VRAM is not held
+    between requests. ComfyUI's cached models are released before loading/running it.
+  - `weights` accepts either a Hugging Face repo id (default: `speridlabs/iris-360`) or a
+    local weights directory.
+  - Saves the PNG with its GPano 360° metadata under ComfyUI's `output/` directory and
+    returns an `IMAGE` plus the saved path.
 - **Iris-360 Extract Lat/Lon Patch**
   - Four geometry parameters: center `longitude`, center `latitude`, `width_px`,
     `height_px` in source equirectangular pixels.
@@ -25,40 +26,36 @@ ComfyUI custom nodes for **Sperid Labs iris-360**: a 9B open-weights model that 
 - **Iris-360 Render Perspective**
   - Rectilinear/gnomonic view from a 2:1 equirectangular image.
   - Parameters: `yaw`, `pitch`, `roll`, `hfov`, output `width`/`height`.
-  - `vfov` is derived from `hfov` and `width/height`; do not specify incompatible
-    horizontal/vertical FOV and aspect ratios.
+  - `vfov` is derived from `hfov` and `width/height`.
 
-## Requirements / paths
+## Weights
 
-The node imports iris-360 directly into ComfyUI's Python environment and executes it
-in the same process.
+The vendored code is in `vendor/iris-360` (source and licenses included there). Model
+weights are not included. Either let the pipeline load the repo id
+`speridlabs/iris-360`, or download a local copy:
 
-Current local defaults:
+```bash
+python download_weights.py --dest /path/to/ComfyUI/models/iris-360
+```
 
-- iris-360 source checkout: `/mnt/data/comfy/iris-360` (`iris_path` widget)
-- weights: `/mnt/data/models/iris-360` (`weights` widget)
-- non-commercial license (iris-360 Dev + FLUX.2 Klein non-commercial)
+Then set the node's `weights` widget to that directory. `fast` and `dev` use int8 weights;
+`base` uses bf16.
 
-Both paths are node widgets and can be changed in the UI.
+License: non-commercial (iris-360 Dev + FLUX.2 Klein non-commercial); see
+`vendor/iris-360/LICENSE.md` and `vendor/iris-360/LICENSE-FLUX.md`.
 
 ## GPU selection
 
-In-process `device` uses ComfyUI's visible CUDA mapping:
+`device` uses ComfyUI's visible CUDA mapping (`auto`, `cuda`, `cuda:0`, `cuda:1`, `cpu`).
+The pipeline is loaded in host memory and offloaded to the chosen card with tiled decode.
+Before loading/running, the node unloads ComfyUI's cached models to free VRAM.
 
-- Current `w3090_4080` server order: `cuda:0` = RTX 4080 SUPER, `cuda:1` = RTX 3090 Ti.
-- Before loading/running iris-360, the node unloads ComfyUI's cached models to free VRAM;
-  the iris pipeline itself is kept in host memory and offloaded to the chosen card.
-- `fast` uses 8 steps; `dev` uses 50 steps; `base` is the guided 50-step model.
-
-`iris-360` `fast` + `dev` int8 weights are installed (~27.4 GB total); generation takes
-roughly 80 seconds cold on a 3090 Ti with `fast` BEFORE prompt-enhancer rewrite.
-
-## Tools moved into this repo
+## Tools
 
 - `extract_latlon_patch.py` — standalone four-parameter lat/lon patch CLI
 - `render_equirect_view.py` — standalone rectilinear view renderer
 - `test_patch_limits.py` — polar-line/limit accuracy tests
-- `download_weights.py` — resumable parallel range downloader used to fetch the model
+- `download_weights.py` — resumable parallel range downloader for the weights
 
 Run tests:
 

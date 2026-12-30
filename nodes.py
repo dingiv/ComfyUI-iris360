@@ -19,15 +19,15 @@ from .extract_latlon_patch import extract_quad
 from .render_equirect_view import render_view
 
 LOG = logging.getLogger("iris360")
-DEFAULT_IRIS_ROOT = "/mnt/data/comfy/iris-360"
-DEFAULT_IRIS_WEIGHTS = "/mnt/data/models/iris-360"
+VENDOR_ROOT = Path(__file__).resolve().parent / "vendor" / "iris-360"
+DEFAULT_IRIS_WEIGHTS = "speridlabs/iris-360"
 
 # One pipeline per ComfyUI process. It is loaded into host memory and offloaded to the
 # selected CUDA card one component at a time, so it does not pin VRAM between requests
 # and does not spawn a second Python process.
 _PIPELINE_LOCK = threading.RLock()
 _PIPELINE: object | None = None
-_PIPELINE_KEY: tuple[str, str, str, str, str, bool] | None = None
+_PIPELINE_KEY: tuple[str, str, str, str, bool] | None = None
 
 
 def _pil_to_tensor(image: Image.Image) -> torch.Tensor:
@@ -56,36 +56,44 @@ def _next_output_path(filename_prefix: str, width: int, height: int) -> tuple[st
     return os.path.join(folder, name), name
 
 
-def _resolve_iris_root(path_value: str) -> Path:
-    p = Path(path_value).expanduser()
-    if p.is_dir() and (p / "iris360" / "__init__.py").is_file():
-        return p.resolve()
-    raise RuntimeError(
-        f"iris-360 source directory not found: {p} (expected a directory containing iris360/)"
-    )
-
-
-def _import_iris(root: Path):
-    root_str = str(root)
+def _import_iris():
+    root = VENDOR_ROOT.resolve()
+    if not (root / "iris360" / "__init__.py").is_file():
+        raise RuntimeError(f"vendored iris360 package missing: {root}")
     existing = sys.modules.get("iris360")
     if existing is not None and getattr(existing, "__file__", None):
         existing_root = Path(existing.__file__).resolve().parent.parent
         if existing_root != root:
-            raise RuntimeError(
-                f"iris360 is already imported from {existing_root}, requested {root}; "
-                "use one checkout per ComfyUI process"
-            )
-    elif root_str not in sys.path:
+            raise RuntimeError(f"iris360 is already imported from {existing_root}, expected {root}")
+        return existing
+    root_str = str(root)
+    if root_str not in sys.path:
         sys.path.insert(0, root_str)
-        importlib.invalidate_caches()
+    importlib.invalidate_caches()
     try:
         import iris360
     except Exception as exc:
-        raise RuntimeError(f"failed to import iris360 from {root}: {exc}") from exc
+        raise RuntimeError(f"failed to import vendored iris360 from {root}: {exc}") from exc
     imported_root = Path(iris360.__file__).resolve().parent.parent
     if imported_root != root:
         raise RuntimeError(f"iris360 imported from {imported_root}, expected {root}")
     return iris360
+
+
+def _resolve_weights_source(weights: str) -> str:
+    value = (weights or "").strip()
+    if not value:
+        raise ValueError("weights must be a local directory or Hugging Face repo id")
+    p = Path(value).expanduser()
+    if p.is_dir():
+        return str(p.resolve())
+    if p.is_absolute() or value.startswith((".", "~")) or p.exists():
+        raise RuntimeError(f"iris-360 weights directory not found: {p}")
+    if "/" not in value:
+        raise ValueError(
+            f"weights must be a local directory or repo id such as speridlabs/iris-360, got {value!r}"
+        )
+    return value
 
 
 def _target_device(device: str) -> str:
@@ -133,9 +141,9 @@ def _release_pipeline_locked() -> None:
 
 def _get_pipeline(
     iris,
-    key: tuple[str, str, str, str, str, bool],
+    key: tuple[str, str, str, str, bool],
     *,
-    weights_dir: Path,
+    weights_source: str,
     variant: str,
     precision: str,
     target_device: str,
@@ -152,7 +160,7 @@ def _get_pipeline(
         _free_comfyui_models()
         LOG.info(
             "iris-360: loading %s variant=%s precision=%s into host memory, offload device=%s",
-            weights_dir, variant, precision, target_device,
+            weights_source, variant, precision, target_device,
         )
         kwargs: dict = {
             "variant": variant,
@@ -162,7 +170,7 @@ def _get_pipeline(
         if not enhance_prompt:
             kwargs["enhancer"] = None
         try:
-            pipeline = iris.Iris360Pipeline.from_pretrained(str(weights_dir), **kwargs)
+            pipeline = iris.Iris360Pipeline.from_pretrained(weights_source, **kwargs)
             if target_device != "cpu":
                 pipeline.model.enable_model_cpu_offload(target_device, pin_memory=False)
                 pipeline.model.enable_vae_tiling()
@@ -228,14 +236,7 @@ class Iris360GeneratePanorama:
                     "STRING",
                     {
                         "default": DEFAULT_IRIS_WEIGHTS,
-                        "tooltip": "Local directory containing the downloaded iris-360 model repository.",
-                    },
-                ),
-                "iris_path": (
-                    "STRING",
-                    {
-                        "default": DEFAULT_IRIS_ROOT,
-                        "tooltip": "Local iris-360 source checkout (the directory containing iris360/). Imported directly into ComfyUI's Python process.",
+                        "tooltip": "Local directory or Hugging Face repo id of the iris-360 weights repository.",
                     },
                 ),
                 "filename_prefix": (
@@ -270,17 +271,11 @@ class Iris360GeneratePanorama:
         enhance_prompt,
         device,
         weights,
-        iris_path,
         filename_prefix,
         reference_images=None,
     ):
         prompt = (prompt or "").strip()
-        weights_dir = Path(weights).expanduser()
-        if not weights_dir.is_dir():
-            raise RuntimeError(
-                f"iris-360 weights directory not found: {weights_dir}; "
-                "run download_weights.py first or set the weights widget"
-            )
+        weights_source = _resolve_weights_source(weights)
         if not prompt and reference_images is None:
             raise ValueError("provide a prompt, reference_images, or both")
 
@@ -298,13 +293,11 @@ class Iris360GeneratePanorama:
             for i in range(image_count):
                 reference_images_pil.append(Image.fromarray(_tensor_to_uint8(reference_images[i])))
 
-        root = _resolve_iris_root(iris_path)
         with _PIPELINE_LOCK:
-            iris = _import_iris(root)
+            iris = _import_iris()
             target_device = _target_device(device)
             key = (
-                str(root),
-                str(weights_dir.resolve()),
+                weights_source,
                 variant,
                 precision,
                 target_device,
@@ -314,7 +307,7 @@ class Iris360GeneratePanorama:
             pipeline = _get_pipeline(
                 iris,
                 key,
-                weights_dir=weights_dir,
+                weights_source=weights_source,
                 variant=variant,
                 precision=precision,
                 target_device=target_device,

@@ -7,6 +7,7 @@ small files), and write atomically to the final path.
 """
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import hashlib
 import json
@@ -22,7 +23,6 @@ import requests
 REPO = "speridlabs/iris-360"
 API = f"https://hf-mirror.com/api/models/{REPO}/tree/main"
 BASE = f"https://hf-mirror.com/{REPO}/resolve/main"
-DEST = Path("/mnt/data/models/iris-360")
 DIRS = [
     "text_encoder-int8",
     "tokenizer",
@@ -34,7 +34,6 @@ DIRS = [
 ROOT_FILES = ["LICENSE.md", "LICENSE-FLUX.md", "README.md"]
 WORKERS = 16
 CHUNK = 32 * 1024 * 1024
-STATE = DEST / ".download_state.json"
 THREAD_LOCAL = threading.local()
 
 
@@ -219,16 +218,25 @@ def download_small(item: dict, part: Path) -> None:
 
 
 def main() -> int:
-    DEST.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description="Download iris-360 weights from hf-mirror.")
+    parser.add_argument(
+        "--dest",
+        type=Path,
+        default=Path("iris-360"),
+        help="destination directory (default: ./iris-360)",
+    )
+    args = parser.parse_args()
+    dest = args.dest.expanduser()
+    dest.mkdir(parents=True, exist_ok=True)
     entries = manifest()
     entries.sort(key=lambda x: x["size"])
     total = sum(x["size"] for x in entries)
-    print(f"{len(entries)} files, {total / 1e9:.2f} GB -> {DEST}", flush=True)
+    print(f"{len(entries)} files, {total / 1e9:.2f} GB -> {dest}", flush=True)
     started = time.time()
     done_bytes = 0
     for item in entries:
         rel = item["path"]
-        final = DEST / rel
+        final = dest / rel
         final.parent.mkdir(parents=True, exist_ok=True)
         ok = False
         if final.exists() and final.stat().st_size == item["size"]:
